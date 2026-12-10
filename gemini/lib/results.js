@@ -11,8 +11,11 @@ import { canonicalMissingMaterials, confirmsSixWeekUnhealedTympanicPerforation, 
   hasExplicitOrbitalFractureEnophthalmosLink, isCanonicalCardiacRuptureEvidence, normalizeMuscleStrengthFacts,
   hasExplicitLimbLengthDifferenceLink, hasVerifiedModerateShockEvidence, parseNumber, quotedDentalDefectCount,
   sourceReferenceMatches, hasSameEyeInjuryContext, hasRibSpecificFractureStatement, sharedInjuryMemberFromQuote,
-  minorClinicalConditionValue, minorClinicalFindingMatchesQuote, hasUnresolvedAnteriorChamberTreatment } from './facts.js';
-import { eventDateAnchorsConflict, eventIdForSelectedInjuryDate, parseEventDateAnchors } from './event-date-logic.js';
+  minorClinicalConditionValue, minorClinicalFindingMatchesQuote, hasUnresolvedAnteriorChamberTreatment,
+  documentedDigestiveOperations, quotedDigestiveRuptureMatchesOperation, scalpLabelHasQuotedSite,
+  traumaticSubduralEffusionAttribution } from './facts.js';
+import { eventDateAnchorsConflict, eventIdForSelectedInjuryDate, hasNonCurrentClinicalContext,
+  parseEventDateAnchors } from './event-date-logic.js';
 
 export const gradeOrder = {
   injury: Object.freeze(['重伤一级', '重伤二级', '轻伤一级', '轻伤二级', '轻微伤']),
@@ -1188,19 +1191,7 @@ function vertebralCompressionEvidence(node, evidence, factValue) {
     const ratio = matchingRatios[0];
     if (level.index > ratio.index || ratio.index - level.index > 48) continue;
     const token = normalize(ratio[1]);
-    let compression;
-    if (token.includes('/')) {
-      const [numerator, denominator] = token.split('/').map(Number);
-      if (!denominator) continue;
-      compression = numerator / denominator;
-    } else if (token.includes('分之')) {
-      const [denominatorText, numeratorText] = token.split('分之');
-      const denominator = parseNumber(denominatorText), numerator = parseNumber(numeratorText);
-      if (!denominator) continue;
-      compression = numerator / denominator;
-    } else if (token.endsWith('%')) {
-      compression = Number(token.slice(0, -1)) / 100;
-    }
+    const compression = compressionFraction(token);
     if (!Number.isFinite(compression) || compression < 0 || compression > 1) continue;
     const quotedRatios = [...valueText.matchAll(ratioPattern)];
     ratioPattern.lastIndex = 0;
@@ -1217,6 +1208,65 @@ function vertebralCompressionEvidence(node, evidence, factValue) {
       supports: !negated && !uncertain && atLeastOneThird };
   }
   return null;
+}
+
+const namedVertebra = String.raw`(?:\b[CTLS]\s*\d{1,2}(?!\d)|第?\s*[一二两三四五六七八九十百\d]+(?:颈|胸|腰|骶)椎)`;
+const namedVertebraPattern = new RegExp(namedVertebra, 'giu');
+const vertebralCompressionDiagnosis = new RegExp(String.raw`(?<site>${namedVertebra}|[颈胸腰骶]椎|椎体)(?:椎体|椎|节)?\s*(?:急性|新鲜|轻度)?\s*压缩(?:性)?骨折`, 'giu');
+const compressionReading = /压缩(?:比例|程度|比|率)?\s*[:：]?\s*|\(\s*/gu;
+const compressionAmount = /^(?:(?:又|另)?(?:记(?:载)?|测得|报告)\s*)?(?:为\s*|等于\s*)?(?<approx>约为?|估计\s*)?(?<bound>未达(?:到)?|不到|不超过|小于|低于|少于|不足|≤|<=|<|至少|不低于|达到|达|大于等于|超过|大于|≥|>=|>)?\s*(?<amount>\d+\s*\/\s*\d+|[零〇一二两三四五六七八九十百]+分之[零〇一二两三四五六七八九十百]+|\d+(?:\.\d+)?\s*%)\s*(?<suffix>以下|以内|以上|左右)?/u;
+
+function compressionFraction(token) {
+  if (token.endsWith('%')) return Number(token.slice(0, -1)) / 100;
+  const [numerator, denominator] = token.includes('/') ? token.split('/').map(Number)
+    : token.split('分之').map(parseNumber).reverse();
+  return denominator ? numerator / denominator : NaN;
+}
+
+function vertebralCompressionRatioMissing(facts, description, assessmentEventId) {
+  const fractures = facts.filter(fact => fact.source === 'description' && fact.verification === 'quoted'
+    && reliableCertainties.has(fact.certainty) && /压缩(?:性)?骨折/u.test(String(fact.value)))
+    .flatMap(fact => [...String(fact.evidence).matchAll(vertebralCompressionDiagnosis)]);
+  if (!fractures.length) return false;
+  const key = vertebralLevelKey;
+  const levels = new Set(fractures.map(fracture => key(fracture.groups.site)));
+  const text = String(description).normalize('NFKC');
+  const events = parseEventDateAnchors(text);
+  const selected = /^E(\d+)$/u.exec(assessmentEventId || '');
+  const start = events.length > 1 && selected ? events[Number(selected[1]) - 1]?.index : 0;
+  const end = events.length > 1 && selected ? events[Number(selected[1])]?.index : text.length;
+  const readings = new Map();
+  for (const sentence of text.slice(start, end).matchAll(/[^。！？；;\n]+/gu)) {
+    const observedFractures = [...sentence[0].matchAll(vertebralCompressionDiagnosis)];
+    if (!observedFractures.length) continue;
+    const namedLevels = [...sentence[0].matchAll(namedVertebraPattern)];
+    for (const match of sentence[0].matchAll(compressionReading)) {
+      const anchor = observedFractures.findLast(fracture => fracture.index + fracture[0].length <= match.index);
+      if (!anchor || match.index - anchor.index - anchor[0].length > 48) continue;
+      const context = sentence[0].slice(anchor.index, match.index);
+      const nearestLevel = namedLevels.findLast(level => level.index <= match.index);
+      const level = nearestLevel?.index >= anchor.index ? key(nearestLevel[0]) : key(anchor.groups.site);
+      if (!levels.has(level) || hasNonCurrentClinicalContext(text, (start || 0) + sentence.index + anchor.index,
+        (start || 0) + sentence.index + match.index + match[0].length)
+        || /(?:陈旧|既往|外伤前|(?:疑似|未见|无|可疑)[^，,]{0,10}压缩(?:性)?骨折)/u.test(context)) continue;
+      const between = sentence[0].slice(anchor.index + anchor[0].length, match.index);
+      // A lung or another anatomical structure's reading is not a vertebral ratio.
+      if (!/^\s*[,，]?\s*(?:(?:同一)?椎体\s*)?$/u.test(between)
+        && !(nearestLevel && nearestLevel.index >= anchor.index + anchor[0].length
+          && /^\s*(?:椎体|椎|节)?\s*$/u.test(sentence[0].slice(nearestLevel.index + nearestLevel[0].length, match.index)))) continue;
+      const amount = compressionAmount.exec(sentence[0].slice(match.index + match[0].length));
+      if (!amount) continue;
+      const { bound, approx, suffix } = amount.groups;
+      const ratio = compressionFraction(amount.groups.amount.replace(/\s+/gu, ''));
+      const atMost = !approx && suffix !== '左右' && suffix !== '以上'
+        && !/^(?:至少|不低于|达到|达|大于等于|超过|大于|≥|>=|>)$/u.test(bound || '')
+        && ratio >= 0 && ratio <= 1 / 3;
+      const statements = readings.get(level) || [];
+      statements.push(atMost);
+      readings.set(level, statements);
+    }
+  }
+  return [...levels].some(level => !readings.get(level)?.length || readings.get(level).some(atMost => !atMost));
 }
 
 function visualFieldRequirement(node) {
@@ -1694,7 +1744,11 @@ function hearingThresholdFollowUp(logic, facts, sourceText) {
   return '当前无法自动核实听力阈值及其与本次损伤的因果关系：请核对相关耳别0.5、1、2、4kHz纯音气导听阈四频均值、年龄修正及dB HL单位；双耳或“另一耳”条件须分别对应左右耳。';
 }
 
-function evaluateConditionLeaf(node, facts, eventId = null, ageAdjustmentEnabled = false) {
+function digestiveSurgerySite(node) {
+  return /^(胃|肠|胆囊|胆道)全层破裂后[^。]*手术治疗$/u.exec(normalize(node.conditionText || ''))?.[1];
+}
+
+function evaluateConditionLeaf(node, facts, eventId = null, ageAdjustmentEnabled = false, digestiveSurgeryGroup = false) {
   let predicate = node.predicate;
   if (isScopedEvidenceField(predicate?.field)) return evaluateScopedEvidence(predicate, facts);
   // A quote read for a scoped check is not itself an affirmative legacy finding.
@@ -1732,23 +1786,54 @@ function evaluateConditionLeaf(node, facts, eventId = null, ageAdjustmentEnabled
     ...(node.factMatch?.valueIncludes || []), ...(node.factMatch?.evidenceAliases || [])])];
   const quotedTermsStrict = [...new Set([...(node.factMatch?.values || []),
     ...(node.factMatch?.valueIncludes || [])])];
+  const scalpWoundCondition = quotedTermsStrict.includes('头皮创口');
+  // Require a scalp site and an explicit wound, excluding negations.
+  const scalpWoundEvidence = fact => fact.field === 'clinical_finding'
+    && /(?:头皮|头顶部|额顶部|颞顶部|顶枕部|后枕部|枕后|颞枕部|顶部|枕部|颞部|发际内|发际线)/u.test(fact.evidence)
+    && /(?:缝合创口?|创口|伤口|裂创|裂伤|裂口)/u.test(fact.evidence)
+    && !/(?:未见|未查见|未发现|未提示|没有|无|否认|排除|不存在)[^，,。！？；;、\n]{0,10}(?:缝合创口?|创口|伤口|裂创|裂伤|裂口)/u.test(fact.evidence);
   const quotedTermMatches = fact => fact.verification === 'quoted'
-    && quotedTermsStrict.some(term => {
+    && ((scalpWoundCondition && scalpWoundEvidence(fact)) || quotedTermsStrict.some(term => {
       if (typeof term !== 'string' || !term.trim()) return false;
       const evidence = normalizeForMatching(fact.evidence);
       const index = evidence.indexOf(normalizeForMatching(term));
       const negation = /(?:未见|未发现|未提示|未查见|未检查出|未提及|未记载|未出现|没有|不存在|否认|排除|无)[^，,。！？；;、\n]{0,18}$/u;
       return index >= 0 && !negation.test(evidence.slice(0, index));
-    });
+    }));
   const termInEvidence = fact => fact.verification === 'quoted'
     && quotedTermsAll.some(term => typeof term === 'string' && term.trim() && includesNormalizedText(fact.evidence, term));
   const candidates = facts.filter(fact => (acceptedFields.has(fact.field) || termInEvidence(fact))
     && fact.source === 'description'
     && (fact.verification === 'quoted' || parserQuotedCardiacFact(fact)));
+  if (/^外伤性硬(?:脑)?膜下积液$/u.test(normalize(node.sourceText))) {
+    const observations = candidates.map(fact => ({ fact, attribution: traumaticSubduralEffusionAttribution(fact.evidence) }));
+    const supporting = observations.filter(({ fact, attribution }) => attribution === 'affirmed'
+      && reliableCertainties.has(fact.certainty));
+    if (!supporting.length || observations.some(({ attribution }) => attribution === 'unconfirmed')) {
+      return { met: null, evidence: '', factIds: [] };
+    }
+    return { met: true, evidence: uniqueEvidenceText(supporting.map(({ fact }) => fact.evidence)),
+      factIds: supporting.map(({ fact }) => fact.id) };
+  }
+  const requiredDigestiveSite = digestiveSurgerySite(node);
+  const genericDigestiveSurgery = digestiveSurgeryGroup && normalize(node.conditionText) === '须手术治疗';
   const minorValue = !predicate && node.factMatch?.field === 'clinical_finding'
     && node.factMatch.values?.length === 1 && minorClinicalConditionValue(node.sourceText);
   const minorCondition = minorValue && minorClinicalConditionValue(node.factMatch.values[0]) === minorValue ? minorValue : null;
   const relevant = candidates.filter(fact => {
+    if (!scalpLabelHasQuotedSite(fact.value, fact.evidence)) return false;
+    if (requiredDigestiveSite || genericDigestiveSurgery) {
+      const operations = fact.field === 'treatment' ? documentedDigestiveOperations(fact.evidence) : [];
+      // A named operation must prove treatment of the corresponding organ's
+      // rupture, not an unrelated surgery in the same record.
+      if (requiredDigestiveSite) return operations.some(({ groups: { site } }) =>
+        clinicalOrgan({ value: site }) === clinicalOrgan({ value: requiredDigestiveSite })
+        && facts.some(anchor => anchor.id !== fact.id && anchor.eventId === fact.eventId
+          && ['diagnosis', 'imaging_finding', 'clinical_finding', 'injury_type'].includes(anchor.field)
+          && anchor.source === 'description' && anchor.verification === 'quoted'
+          && reliableCertainties.has(anchor.certainty) && quotedDigestiveRuptureMatchesOperation(anchor.evidence, site)));
+      if (operations.length) return false;
+    }
     // A normalized finding here needs the whole documented site and tissue.
     // The suffix shortcut below cannot tell a knee from an eyelid.
     if (minorCondition) {
@@ -2196,9 +2281,11 @@ function collectMedicalConditionAssertions(results) {
 }
 
 export function evaluateConditionLogic(conditionLogic, facts) {
+  const logic = conditionLogic?.logic;
+  const digestiveSurgeryGroup = Boolean(logic?.children && collectLogicNodes(logic).some(({ node }) => digestiveSurgerySite(node)));
   return evaluateConditionTree(conditionLogic, facts,
     (node, scopedFacts, eventId, ageAdjustmentEnabled) =>
-      evaluateConditionLeaf(node, scopedFacts, eventId, ageAdjustmentEnabled),
+      evaluateConditionLeaf(node, scopedFacts, eventId, ageAdjustmentEnabled, digestiveSurgeryGroup),
     { reconcileGroup: reconcileMedicalConditionGroup, collectDetails: collectMedicalConditionAssertions });
 }
 function logicGroups(logic) {
@@ -3073,12 +3160,33 @@ export function normalizeResult(raw, input, context) {
       const evaluated = evaluateLogicNode(group, facts, clause.conditionLogic.ageAdjustment);
       return evaluated.met === true;
     });
+  const symptomOrSignCondition = value => /(?:症状|体征)/u.test(String(value || ''));
+  const unresolvedConditionTexts = clause => logicGroups(clause.conditionLogic.logic).map(group => {
+    const evaluated = evaluateLogicNode(group, facts, clause.conditionLogic.ageAdjustment);
+    return evaluated.met === null ? logicGroupText(group) : null;
+  }).filter(Boolean);
   const unresolvedHigherReviewClauses = supportedGradeRank < 0 ? [] : (context.reviewClauseIds || [])
     .map(id => catalogs[input.assessmentType].clauses.find(clause => clause.id === id))
     .filter(clause => clause?.grade && grades[input.assessmentType].indexOf(clause.grade) < supportedGradeRank
       && clause.conditionLogic?.annotation === 'explicit'
       && evaluateConditionLogic(clause.conditionLogic, facts).met === null
       && clauseHasFactualContact(clause));
+  const higherCompressionClause = input.assessmentType === 'injury' && status === 'preliminary'
+    ? catalogs.injury.clauses.find(clause => clause.id === '5.9.3.b') : null;
+  const unresolvedCompression = higherCompressionClause
+    && grades.injury.indexOf(higherCompressionClause.grade) < supportedGradeRank
+    && vertebralCompressionRatioMissing(facts, input.description, assessmentEventId);
+  if (unresolvedCompression && !unresolvedHigherReviewClauses.some(clause => clause.id === higherCompressionClause.id)) {
+    unresolvedHigherReviewClauses.push(higherCompressionClause);
+  }
+  // A higher grade that is unresolved only because its symptom/sign conditions
+  // are not documented does not block an otherwise fully supported lower grade.
+  // Objective gaps (for example a missing compression ratio) still block.
+  const symptomOnlyHigherClauses = unresolvedHigherReviewClauses.filter(clause => {
+    const texts = unresolvedConditionTexts(clause);
+    return texts.length > 0 && texts.every(symptomOrSignCondition);
+  });
+  const blockingHigherReviewClauses = unresolvedHigherReviewClauses.filter(clause => !symptomOnlyHigherClauses.includes(clause));
   // Newly recognized surface signs must not settle a documented intraocular
   // injury for which this standard still needs the eye-specific treatment record.
   const minorProofIds = status === 'preliminary' && input.assessmentType === 'injury' && grade === '轻微伤'
@@ -3088,7 +3196,7 @@ export function normalizeResult(raw, input, context) {
   const unresolvedEyeTreatment = minorProofIds.length > 0 && minorProofIds.every(id =>
     facts.some(fact => fact.id === id && minorClinicalFindingMatchesQuote(fact.value, fact.evidence)))
     && hasUnresolvedAnteriorChamberTreatment(input.description, assessmentEventId);
-  if (status === 'preliminary' && (unresolvedHigherReviewClauses.length || unresolvedEyeTreatment)) {
+  if (status === 'preliminary' && (blockingHigherReviewClauses.length || unresolvedEyeTreatment)) {
     status = 'insufficient';
     grade = null;
     if (!unresolvedEyeTreatment) {
@@ -3101,7 +3209,7 @@ export function normalizeResult(raw, input, context) {
         reference.reasoning = '该条款条件有来源支持，但有可能影响等级比较的较高条款尚未核实。';
       }
     }
-    for (const clause of unresolvedHigherReviewClauses) {
+    for (const clause of blockingHigherReviewClauses) {
       if (references.some(reference => reference.id === clause.id)) continue;
       const conditions = logicGroups(clause.conditionLogic.logic).map(group => {
         const evaluated = evaluateLogicNode(group, facts, clause.conditionLogic.ageAdjustment);
@@ -3110,6 +3218,20 @@ export function normalizeResult(raw, input, context) {
       });
       references.push({ ...clause, sourceUrl: standard.sourceUrl, evidence: conditions.map(item => item.evidence)
         .filter(Boolean).join('；'), reasoning: '该较高等级候选条款仍有必要条件未核实，不用于当前定级。',
+      relation: 'incomplete', conditions });
+    }
+  }
+  if (status === 'preliminary' && symptomOnlyHigherClauses.length) {
+    warnings.push('较高等级仅缺少症状/体征记录，已按已满足的较低等级输出；如补充相关症状/体征需重新评估。');
+    for (const clause of symptomOnlyHigherClauses) {
+      if (references.some(reference => reference.id === clause.id)) continue;
+      const conditions = logicGroups(clause.conditionLogic.logic).map(group => {
+        const evaluated = evaluateLogicNode(group, facts, clause.conditionLogic.ageAdjustment);
+        return { condition: logicGroupText(group), evidence: evaluated.evidence, factIds: evaluated.factIds,
+          met: evaluated.met };
+      });
+      references.push({ ...clause, sourceUrl: standard.sourceUrl, evidence: conditions.map(item => item.evidence)
+        .filter(Boolean).join('；'), reasoning: '该较高等级仅缺少症状/体征记录，不用于当前定级；如补充需重新评估。',
       relation: 'incomplete', conditions });
     }
   }
@@ -3210,6 +3332,9 @@ export function normalizeResult(raw, input, context) {
     if (!nextSteps.some(step => /窒息征象|呼吸功能/u.test(step))) {
       nextSteps.push('补充颈部、面眼部体征及呼吸功能评估记录，由专业人员核对窒息征象和呼吸功能条件。');
     }
+  }
+  if (unresolvedCompression && status === 'insufficient') {
+    missingMaterials.push('补充影像或阅片记录，核实骨折的压缩比例。');
   }
   if (unresolvedEyeTreatment) {
     missingMaterials.push('补充眼科检查或治疗记录，核对本次前房出血或积血是否需要手术治疗。');

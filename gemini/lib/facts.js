@@ -177,7 +177,7 @@ function ribSiteMentions(text) {
   // De-identification may replace the middle members of a rib ordinal list
   // with placeholders, leaving only "第2、某人、某人骨". Treat the list as a
   // rib site when it is followed by a fracture statement.
-  for (const site of text.matchAll(/第\s*[0-9零〇一二两三四五六七八九十百]+\s*(?:[、,，]\s*(?:某人|某某)\s*)+(?:骨|肋骨)/gu))
+  for (const site of text.matchAll(/第\s*[0-9零〇一二两三四五六七八九十百]+\s*(?:[、,，]\s*(?:(?:第\s*)?[0-9零〇一二两三四五六七八九十百]+|某人|某某)\s*)+(?:骨|肋骨)/gu))
     sites.push(site);
   return sites.sort((left, right) => left.index - right.index);
 }
@@ -388,6 +388,48 @@ export function hasVerifiedModerateShockEvidence(inputText) {
     || /(?:既往史|既往|既有|陈旧|原有|此前|曾经|术前)/u.test(relevantEvidence)
     || hasNonCurrentClinicalContext(text, moderateShock.index, moderateShock.index + moderateShock[0].length)) return false;
   return true;
+}
+
+const subduralEffusion = '硬(?:脑)?膜下积液';
+const effusionTrauma = '(?:(?:本次|此次|本案)?(?:外伤|创伤))';
+const effusionCausalVerb = '(?:引起|导致|造成|所致|致)';
+const effusionCausalCaveat = '(?:依据不足|证据不足|缺乏(?:充分)?依据|不能(?:确认|认定|证明|归因)|尚未(?:证实|明确)|无关|不支持|不明确)';
+const subduralCausalDenial = new RegExp(String.raw`(?:非|不支持|不能(?:认定|确认|证明)|未(?:能)?(?:证实|明确))[^。！？；;\n]{0,18}(?:${effusionTrauma}[^。！？；;\n]{0,14}${subduralEffusion}|${subduralEffusion}[^。！？；;\n]{0,18}${effusionTrauma})|(?:${effusionTrauma}[^。！？；;\n]{0,18}${subduralEffusion}|${subduralEffusion}[^。！？；;\n]{0,24}${effusionTrauma})[^。！？；;\n]{0,12}${effusionCausalCaveat}`, 'u');
+const effusionSiteAndAmount = '(?:少量|少许|大量|局部)?(?:(?:左|右|双)侧)?(?:(?:额|颞|枕|顶){1,2}部)?';
+const subduralDirectAttribution = new RegExp(String.raw`(?:外伤性|创伤性|${effusionTrauma}\s*${effusionCausalVerb})\s*${effusionSiteAndAmount}${subduralEffusion}`, 'gu');
+const subduralConcludingAttribution = new RegExp(String.raw`${subduralEffusion}(?:\s*[、及和与]\s*[^，,、。！？；;\n]{1,18}(?:骨折|出血|血肿|挫(?:裂)?伤)){0,4}(?:\s*[,，]\s*(?:结合|根据|依据)[^，,。！？；;\n]{1,24})?\s*[,，]?\s*(?:(?:上述(?:所见|损伤)?|均|皆|明确|确定|系|为|由|某人|患者|伤者|受检者|被鉴定人)\s*){0,6}${effusionTrauma}\s*(?:所致|引起的|造成的)(?=\s*(?:[，,。！？；;)）\n]|$))`, 'gu');
+
+export function traumaticSubduralEffusionAttribution(inputText) {
+  const text = normalizeInput(inputText);
+  if (subduralCausalDenial.test(text)) return 'unconfirmed';
+  for (const pattern of [subduralDirectAttribution, subduralConcludingAttribution]) {
+    for (const match of text.matchAll(pattern)) {
+      const end = match.index + match[0].length;
+      const prefix = text.slice(0, match.index).split(/[，,。！？；;\n]/u).at(-1);
+      if (canonicalCertainty(prefix + match[0], 'reported') !== 'reported'
+        || /(?:非|没有|无|不考虑|不支持)[^，,]{0,10}$/u.test(prefix)
+        || postposedUnconfirmedFinding.test(text.slice(end))
+        || certaintyForMention(text, match.index, end) !== 'reported'
+        || hasNonCurrentClinicalContext(text, match.index, end)) continue;
+      return 'affirmed';
+    }
+  }
+  return null;
+}
+
+function normalizeTraumaticSubduralEffusionFacts(text) {
+  const findings = [];
+  for (const match of text.matchAll(/[^。！？；;\n]+/gu)) {
+    const evidence = match[0].trim();
+    const start = match.index + match[0].indexOf(evidence);
+    if (evidence.length > MAX_FACT_EVIDENCE_CHARS || historicalSectionHeading(text, start)) continue;
+    const attribution = traumaticSubduralEffusionAttribution(evidence);
+    if (!attribution) continue;
+    findings.push({ id: `SE${start}-0`, field: 'clinical_finding',
+      value: attribution === 'affirmed' ? '外伤性硬脑膜下积液' : '硬脑膜下积液的外伤归因待核',
+      certainty: attribution === 'affirmed' ? 'reported' : 'unknown', source_type: 'user_text', source_excerpt: evidence });
+  }
+  return findings;
 }
 
 function normalizeClinicalFindingFacts(inputText) {
@@ -760,16 +802,18 @@ function normalizeGastrointestinalNonFullThicknessRuptureFacts(inputText) {
   return findings;
 }
 
+const digestiveSite = '十二指肠|空肠|回肠|乙状结肠|结肠|直肠|小肠|大肠|胃壁|胃|胆囊|胆总管|胆管|胆道|肠';
+const fullThicknessDigestiveRupture = new RegExp(String.raw`(?<site>${digestiveSite})[^，,。！？；;\n]{0,24}?(?:全层[^，,。！？；;\n]{0,8}?(?:破裂|裂口|裂伤|破口|撕裂)|(?:破裂|裂口|裂伤|破口|撕裂)[^，,。！？；;\n]{0,8}?全层)`, 'gu');
+
 function normalizeGastrointestinalFullThicknessRuptureFacts(inputText) {
   const text = normalizeInput(inputText);
   const findings = [];
-  const pattern = /(?<site>十二指肠|乙状结肠|小肠|大肠|结肠|直肠|胃壁|胃|胆囊|胆总管|胆管|胆道|肠)[^。！？；;\n]{0,24}?(?:全层[^。！？；;\n]{0,8}(?:破裂|裂口|裂伤|破口|撕裂)|(?:破裂|裂口|裂伤|破口|撕裂)[^。！？；;\n]{0,8}全层)/gu;
   const valueForSite = site => /^(?:胃壁|胃)$/u.test(site) ? '胃全层破裂'
     : /^(?:胆囊)$/u.test(site) ? '胆囊全层破裂'
       : /^(?:胆总管|胆管|胆道)$/u.test(site) ? '胆道全层破裂' : '肠全层破裂';
   for (const clauseMatch of text.matchAll(/[^。！？；;\n]+/gu)) {
     const clause = clauseMatch[0];
-    for (const match of clause.matchAll(pattern)) {
+    for (const match of clause.matchAll(fullThicknessDigestiveRupture)) {
       const start = clauseMatch.index + match.index;
       const end = start + match[0].length;
       if (certaintyFor(text, start, end) !== 'reported' || hasNonCurrentClinicalContext(text, start, end)
@@ -779,6 +823,45 @@ function normalizeGastrointestinalFullThicknessRuptureFacts(inputText) {
     }
   }
   return findings;
+}
+
+const digestiveOperation = new RegExp(String.raw`(?:已(?:经)?|当日|当天|随即|随后|急诊)?\s*(?:施行|实行|实施|进行|接受|完成|予以|行|术式[:：])\s*(?:了|急诊|腹腔镜下|开腹下)?\s*(?<value>(?<site>${digestiveSite})(?:破裂|裂伤|裂口|穿孔|部分|全段|部分肠段|端端|端侧)?(?:修补|切除|吻合|缝合)(?:术)?)`, 'gu');
+
+export function documentedDigestiveOperations(inputText) {
+  const text = normalizeInput(inputText);
+  return [...text.matchAll(digestiveOperation)].filter(match => {
+    const end = match.index + match[0].length;
+    const prefix = text.slice(0, match.index).split(/[，,。！？；;\n]/u).at(-1);
+    return !/(?:需|须|拟|建议|考虑|计划|待|未|假如|若|不能|拒绝|尚未)[^，,]{0,16}$/u.test(prefix)
+      && !/^(?:\s*[,，(]?\s*)(?:计划|未实施|未进行|未完成|暂缓|取消|待定)/u.test(text.slice(end))
+      && !hasNonCurrentClinicalContext(text, match.index, end)
+      && !hasUnresolvedOtherExperiencer(prefix);
+  });
+}
+
+function digestiveSiteFamily(site) {
+  if (/^(?:胃壁|胃)$/u.test(site)) return '胃';
+  if (/^(?:胆总管|胆管|胆道)$/u.test(site)) return '胆道';
+  return site === '胆囊' ? site : '肠';
+}
+
+export function quotedDigestiveRuptureMatchesOperation(evidence, operatedSite) {
+  const family = digestiveSiteFamily(operatedSite);
+  return normalizeInput(evidence).split(/[，,。！？；;\n]/u).some(part =>
+    [...part.matchAll(fullThicknessDigestiveRupture)].some(match => {
+      const site = match.groups.site;
+      if (family !== digestiveSiteFamily(site) || certaintyForMention(part, 0, part.length) !== 'reported'
+        || /非全层|未达全层|未见全层/u.test(match[0])) return false;
+      if (family !== '肠' || [site, operatedSite].includes('肠')) return true;
+      const bowelSegment = bowelSite => /^(?:十二指肠|空肠|回肠|小肠)$/u.test(bowelSite) ? '小肠' : '大肠';
+      return site === operatedSite || bowelSegment(site) === bowelSegment(operatedSite)
+        && [site, operatedSite].includes(bowelSegment(site));
+    }));
+}
+
+function normalizeDigestiveOperationFacts(text) {
+  return documentedDigestiveOperations(text).map(match => ({ id: `GI${match.index}-0`,
+    field: 'treatment', value: match.groups.value, certainty: 'reported', source_type: 'user_text', source_excerpt: match[0] }));
 }
 
 export function normalizeImplantedProsthesisDamageFacts(inputText) {
@@ -807,6 +890,106 @@ export function normalizeImplantedProsthesisDamageFacts(inputText) {
     { field: 'clinical_finding', value: '置入式假体装置需要手术修复', certainty: 'reported',
       source_type: 'user_text', source_excerpt: repairEvidence },
   ];
+}
+
+function normalizeBilateralNasalFractureFacts(text) {
+  const findings = [];
+  for (const match of text.matchAll(/(?:双侧|两侧)\s*鼻骨骨折/gu)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const context = sourceClause(text, match[0], start);
+    if (hasNonCurrentClinicalContext(text, start, end)
+      || certaintyForMention(text, start, end) !== 'reported'
+      || canonicalCertainty(context, 'reported') !== 'reported'
+      || explicitNegationCoversTerm(context, match[0])) continue;
+    findings.push({ id: `NI${start}-0`, field: 'diagnosis', value: '双侧鼻骨骨折', certainty: 'reported',
+      source_type: 'user_text', source_excerpt: match[0] });
+  }
+  return findings;
+}
+
+function normalizeLongBoneMultiSiteFractureFacts(text) {
+  const findings = [];
+  for (const clauseMatch of text.matchAll(/[^。！？；;\n]+/gu)) {
+    const clause = clauseMatch[0];
+    if (!/骨折/u.test(clause) || hasNonCurrentClinicalContext(text, clauseMatch.index, clauseMatch.index + clause.length)
+      || /(?:陈旧|既往|外伤前|术前|术后|拟|计划|考虑|待排|疑似|可疑|未见|未发现|排除|否认)/u.test(clause)) continue;
+    const bones = new Set();
+    for (const match of clause.matchAll(/(?:股骨|胫腓骨|胫骨|腓骨|肱骨|尺骨|桡骨)/gu)) {
+      if (match[0] === '胫腓骨') { bones.add('胫骨'); bones.add('腓骨'); }
+      else bones.add(match[0]);
+    }
+    if (bones.size < 2) continue;
+    findings.push({ id: `LBM${clauseMatch.index}-0`, field: 'clinical_finding',
+      value: '四肢长骨两处以上骨折', certainty: 'derived', source_type: 'user_text',
+      source_excerpt: clause.slice(-MAX_FACT_EVIDENCE_CHARS) });
+  }
+  return findings;
+}
+
+function normalizeFacialScarFacts(text) {
+  const findings = [];
+  const facialSite = /(?:面部|脸部|额部|前额|额头|眉弓|眉部|面颊|颊部|颧部|鼻部|鼻翼|上唇|下唇|口唇|唇)/u;
+  for (const clauseMatch of text.matchAll(/[^。！？；;\n]+/gu)) {
+    const clause = clauseMatch[0];
+    if (!/(?:瘢痕|疤痕)/u.test(clause) || !facialSite.test(clause)) continue;
+    const start = clauseMatch.index, end = start + clause.length;
+    if (hasNonCurrentClinicalContext(text, start, end)
+      || certaintyForMention(text, start, end) !== 'reported'
+      || /(?:陈旧|既往|外伤前|术前|术后|未见|未发现|排除|否认|无)/u.test(clause)
+      || explicitNegationCoversTerm(clause, '瘢痕') || explicitNegationCoversTerm(clause, '疤痕')) continue;
+    findings.push({ id: `FS${start}-0`, field: 'clinical_finding', value: '面部瘢痕',
+      certainty: 'reported', source_type: 'user_text', source_excerpt: clause.slice(-MAX_FACT_EVIDENCE_CHARS) });
+  }
+  return findings;
+}
+
+function normalizeNasalComminutedFractureFacts(text) {
+  const findings = [];
+  for (const match of text.matchAll(/鼻骨(?:[左右]?支)?[^。；;\n]{0,8}?新鲜粉碎性骨折/gu)) {
+    const start = match.index, end = start + match[0].length;
+    const context = sourceClause(text, match[0], start);
+    if (hasNonCurrentClinicalContext(text, start, end)
+      || certaintyForMention(text, start, end) !== 'reported'
+      || canonicalCertainty(context, 'reported') !== 'reported'
+      || explicitNegationCoversTerm(context, match[0])) continue;
+    findings.push({ id: `NC${start}-0`, field: 'diagnosis', value: '鼻骨存在新鲜粉碎性骨折',
+      certainty: 'reported', source_type: 'user_text', source_excerpt: match[0] });
+  }
+  return findings;
+}
+
+function normalizeProstheticReplacementFacts(text) {
+  const findings = [];
+  for (const match of text.matchAll(/(?:已行|行|接受|施行|完成|经行)[^。；;\n]{0,10}?(?:半髋置换|全髋置换|人工股骨头置换|人工全髋关节置换|髋关节置换)/gu)) {
+    const start = match.index, end = start + match[0].length;
+    if (hasNonCurrentClinicalContext(text, start, end)
+      || certaintyForMention(text, start, end) !== 'reported'
+      || /(?:拟|计划|待|未|拒绝|暂缓)/u.test(match[0])) continue;
+    findings.push({ id: `PR${start}-0`, field: 'clinical_finding', value: '已行假体置换',
+      certainty: 'reported', source_type: 'user_text', source_excerpt: match[0] });
+  }
+  return findings;
+}
+
+function normalizeTympanicPerforationFacts(text) {
+  const findings = [];
+  if (!/(?:外伤|受伤|打伤|伤后|车祸|摔伤)/u.test(text)) return findings;
+  for (const clauseMatch of text.matchAll(/[^。！？；;\n]+/gu)) {
+    const clause = clauseMatch[0];
+    if (!/鼓膜/u.test(clause) || !/穿孔/u.test(clause)
+      || /(?:陈旧|既往|外伤前|术前|术后|未见|无|否认|排除)/u.test(clause)) continue;
+    const start = clauseMatch.index, end = start + clause.length;
+    if (hasNonCurrentClinicalContext(text, start, end)
+      || certaintyForMention(text, start, end) !== 'reported') continue;
+    const duration = /(?:6\s*周|42\s*天|四十二天|六周)/u.test(clause)
+      || /(?:已达|超过)\s*(?:4[2-9]|[5-9]\d|\d{3,})\s*天/u.test(clause);
+    const unhealed = /(?:未(?:能)?自行愈合|未愈合|仍未愈合)/u.test(clause);
+    findings.push({ id: `TM${start}-0`, field: 'clinical_finding',
+      value: duration && unhealed ? '外伤性鼓膜穿孔6周不能自行愈合' : '外伤性鼓膜穿孔',
+      certainty: 'reported', source_type: 'user_text', source_excerpt: clause.slice(-MAX_FACT_EVIDENCE_CHARS) });
+  }
+  return findings;
 }
 
 function normalizeNasalSeptumCombinationFacts(inputText) {
@@ -1521,7 +1704,7 @@ export function sharedInjuryMemberFromQuote(evidence, value) {
 }
 
 function positionedClinicalQuoteStart(id) {
-  const match = /^(?:CI|RI|MF)(\d+)-\d+$/u.exec(id || '');
+  const match = /^(?:CI|RI|MF|NI|GI|SE)(\d+)-\d+$/u.exec(id || '');
   return match ? Number(match[1]) : null;
 }
 
@@ -1570,7 +1753,8 @@ const minorFaceSite = `(?:颜面部?|面颧(?:区|部)|面部|脸部?|面颊部?
 const minorSide = `(?:${compoundSide}|双(?=眼))`;
 const minorSubsite = '(?:外侧|内侧|上方|下方|外上方|外下方|内上方|内下方|外上|外下|内上|内下)?';
 const minorRegion = String.raw`(?:${minorSide})?\s*(?:${minorEyeSite}|${minorFaceSite})${minorSubsite}`;
-const minorTissue = String.raw`(?:\s*(?:皮肤(?:软组织)?|皮下\s*软组织|软组织))?`;
+const minorFaceRegion = String.raw`(?:${minorSide})?\s*(?:${minorFaceSite})${minorSubsite}`;
+const minorTissue = String.raw`(?:\s*(?:皮肤(?:软组织)?|皮下\s*软组织|软组织|[粘黏]膜))?`;
 const minorJoin = /\s*(?:以及|[、及和与])\s*/u;
 const minorRegionParts = new RegExp(String.raw`^(?<side>${minorSide})?\s*(?<site>${minorEyeSite}|${minorFaceSite})${minorSubsite}${minorTissue}$`, 'u');
 const minorEyeSiteOnly = new RegExp(`^${minorEyeSite}$`, 'u');
@@ -1578,8 +1762,11 @@ const minorLocationWords = String.raw`(?:\s*(?:局部|查见|可见|见|有|呈|
 const minorMeasurement = String.raw`(?:(?:约为|约|为)?\s*\d+(?:\.\d+)?\s*(?:cm|mm|厘米|毫米)?\s*[×xX*]\s*\d+(?:\.\d+)?\s*(?:cm|mm|厘米|毫米)\s*)?`;
 const minorLocalizedBruise = String.raw`皮下\s*(?:出血|血肿|瘀血|淤血|青紫(?:色)?)|青紫(?:色)?|瘀斑|淤斑|瘀青|淤青|[淡暗深浅]?(?:紫红色|红紫色)`;
 const minorSwelling = /^\s*[,，、]?\s*(?:(?:伴有?|并有?|且有?|及)\s*)?(?:(?:稍有|稍|略|轻微|轻度|明显|较明显|局部|可见|有)\s*){0,4}(?:肿胀|红肿)/u;
-const namedMinorInjury = new RegExp(String.raw`(?<members>${minorRegion}${minorTissue}(?:\s*(?:以及|[、及和与])\s*${minorRegion}${minorTissue}){0,5})\s*(?:均(?:为|有|可见)?)?${minorLocationWords}(?:擦挫伤|挫擦伤|挫伤)`, 'gu');
-const bruisingMinorInjury = new RegExp(String.raw`(?<member>${minorRegion}${minorTissue})${minorLocationWords}${minorMeasurement}(?<finding>${minorLocalizedBruise})`, 'gu');
+const namedMinorInjury = new RegExp(String.raw`(?<members>${minorRegion}${minorTissue}(?:\s*(?:以及|[、及和与])\s*${minorRegion}${minorTissue}){0,5})\s*(?:均(?:为|有|可见)?)?${minorLocationWords}(?:擦挫伤|挫擦伤|钝挫伤|挫伤)`, 'gu');
+const bruisingMinorInjury = new RegExp(String.raw`(?<members>${minorRegion}${minorTissue}(?:\s*(?:以及|[、及和与])\s*${minorRegion}${minorTissue}){0,5})${minorLocationWords}${minorMeasurement}(?<finding>${minorLocalizedBruise})`, 'gu');
+// "面部软组织肿胀" is an explicit facial-contusion equivalent in 5.2.5.c.
+// Require the tissue word so a bare organ swelling is not read as a contusion.
+const facialSwellingMinorInjury = new RegExp(String.raw`(?<member>${minorFaceRegion}${minorTissue})${minorLocationWords}(?<finding>软组织\s*(?:肿胀|红肿))`, 'gu');
 const mucosalMinorInjury = new RegExp(String.raw`(?<side>${minorSide})?\s*(?<site>口腔|上唇|下唇|口唇|唇|面颊|颊|牙龈)(?:内侧|内面|部|内)?\s*[粘黏]膜${minorLocationWords}(?:破损|破裂|裂伤|裂创|撕裂|创口)`, 'gu');
 const unconfirmedClinicalFinding = '(?:未(?:查及|检及|查见|查到|检出|检查出|见|发现|证实|显示|提示|明确)|没有|不存在|阴性|否认|已排除|不排除|不除外|不能排除|疑似|可疑|可能|待排|待查|待核实|待确认)';
 // A comma only introduces a qualification when it clearly refers back to
@@ -1628,15 +1815,19 @@ function minorFindingQuotes(inputText) {
       put(named.index, named.index + named[0].length, members, false);
     }
     for (const bruise of sentence.matchAll(bruisingMinorInjury)) {
-      const member = region(bruise.groups.member);
-      if (member.site === '眼球') continue; // Ocular-surface bleeding is not a periocular bruise.
+      const members = bruise.groups.members.split(minorJoin).map(region)
+        .filter(member => member.site !== '眼球'); // Ocular-surface bleeding is not a periocular bruise.
+      if (!members.length) continue;
       let end = bruise.index + bruise[0].length;
       if (/紫红色|红紫色/u.test(bruise.groups.finding)) {
         const swelling = minorSwelling.exec(sentence.slice(end));
         if (!swelling) continue; // Color alone is not enough here.
         end += swelling[0].length;
       }
-      put(bruise.index, end, [member], true);
+      put(bruise.index, end, members, true);
+    }
+    for (const swelling of sentence.matchAll(facialSwellingMinorInjury)) {
+      put(swelling.index, swelling.index + swelling[0].length, [region(swelling.groups.member)], true);
     }
     for (const mucosa of sentence.matchAll(mucosalMinorInjury)) {
       const { site, side } = mucosa.groups;
@@ -1677,6 +1868,27 @@ function normalizeMinorClinicalFindingFacts(findings) {
     id: `MF${start}-${index}`, field: 'clinical_finding', value,
     certainty: derived ? 'derived' : 'reported', source_type: 'user_text', source_excerpt: evidence,
   }));
+}
+
+// 5.1.5.c names scalp wounds by region, not necessarily by the literal site name.
+const scalpWoundQuote = /(?:左|右|双侧|两侧)?(?:头皮|头顶部|额顶部|颞顶部|顶枕部|后枕部|枕后|颞枕部|顶部|枕部|颞部|发际内|发际线)[^。；;\n]{0,16}?(?:缝合创口?|创口|伤口|裂创|裂伤|裂口)/gu;
+const scalpWoundNegation = /(?:未见|未查见|未发现|未提示|没有|无|否认|排除|不存在)[^，,。！？；;、\n]{0,10}$/u;
+
+function normalizeScalpWoundFacts(inputText) {
+  const text = normalizeInput(inputText);
+  const facts = [];
+  for (const match of text.matchAll(scalpWoundQuote)) {
+    const quote = match[0].trim();
+    const start = match.index;
+    const end = start + match[0].length;
+    const before = text.slice(Math.max(0, start - 24), start);
+    if (scalpWoundNegation.test(before)
+      || hasNonCurrentClinicalContext(text, start, end)
+      || certaintyForMention(text, start, end) !== 'reported') continue;
+    facts.push({ id: `SW${start}`, field: 'clinical_finding', value: '头皮创口', certainty: 'reported',
+      source_type: 'user_text', source_excerpt: quote });
+  }
+  return facts;
 }
 
 // Blood explicitly observed in the anterior chamber may require more than a
@@ -3903,6 +4115,28 @@ function normalizeAnonymizedRibFractureFacts(inputText) {
     facts.push({ id: `ARL${match.index}-sites`, field: 'fracture_site_count', value: positions,
       certainty: 'derived', source_type: 'derived', derived_from: [countId], source_excerpt: evidence });
   }
+  const twoSided = new RegExp(String.raw`(?<side1>${compoundSide})?\s*第\s*(?<first1>${amount})`
+    + String.raw`\s*(?<rest1>(?:[、,，]\s*${positionItem}\s*)+)`
+    + String.raw`(?:肋|骨)\s*[及和与]\s*(?<side2>${compoundSide})?\s*第\s*(?<first2>${amount})`
+    + String.raw`\s*(?<rest2>(?:[、,，]\s*${positionItem}\s*)+)`
+    + String.raw`\s*(?:骨)?\s*(?:新鲜|陈旧)?\s*骨折`, 'gu');
+  for (const match of text.matchAll(twoSided)) {
+    const certainty = certaintyFor(text, match.index, match.index + match[0].length);
+    if (certainty !== 'reported' || hasNonCurrentClinicalContext(text, match.index, match.index + match[0].length)) continue;
+    const positions = 2 + (match.groups.rest1.match(/[、,，]/gu) || []).length
+      + (match.groups.rest2.match(/[、,，]/gu) || []).length;
+    if (positions < 3) continue;
+    const evidence = match[0].trim();
+    const countId = `ART${match.index}-roots`;
+    facts.push({ id: `ART${match.index}-type`, field: 'injury_type', value: 'rib_fracture',
+      certainty: 'reported', source_type: 'user_text', source_excerpt: evidence });
+    facts.push({ id: `ART${match.index}-site`, field: 'anatomical_site', value: '肋骨',
+      certainty: 'reported', source_type: 'user_text', source_excerpt: evidence });
+    facts.push({ id: countId, field: 'fractured_rib_count', value: positions,
+      certainty: 'derived', source_type: 'user_text', source_excerpt: evidence });
+    facts.push({ id: `ART${match.index}-sites`, field: 'fracture_site_count', value: positions,
+      certainty: 'derived', source_type: 'derived', derived_from: [countId], source_excerpt: evidence });
+  }
   return facts;
 }
 
@@ -4113,6 +4347,23 @@ function uniqueSourceClauseForExactValue(sourceText, value) {
     if (clauses.size > 1) return null;
   }
   return clauses.size ? clauses.values().next().value : undefined;
+}
+
+export function scalpLabelHasQuotedSite(value, evidence) {
+  if (typeof value !== 'string' || !value.includes('头皮')) return true;
+  const wound = /裂创|裂伤|裂口|创口|缝合创|伤口|撕裂/u;
+  const lesion = value.match(/擦挫伤|挫擦伤|挫伤|擦伤|血肿|裂创|裂伤|裂口|创口|伤口|撕裂|撕脱|缺损|瘢痕|疤痕/u)?.[0];
+  const sitePattern = /(?:头皮|头顶部|额顶部|颞顶部|顶枕部|后枕部|枕后|颞枕部|顶部|枕部|颞部|发际内|发际线)/gu;
+  return normalizeInput(evidence).split(/[，,、。！？；;\n]/u).some(part => {
+    for (const site of part.matchAll(sitePattern)) {
+      const detail = part.slice(site.index + site[0].length, site.index + 24)
+        .split(/眼睑|[上下]睑|[内外]眦|眼眶|眼周/u)[0];
+      if (!lesion || (wound.test(lesion) ? wound.test(detail)
+        : lesion === '挫伤' || lesion === '擦挫伤' || lesion === '挫擦伤' ? /擦挫伤|挫擦伤|挫伤/u.test(detail)
+          : detail.includes(lesion))) return true;
+    }
+    return false;
+  });
 }
 
 function diagnosisEvidenceSupportsValue(value, evidence) {
@@ -4452,8 +4703,11 @@ function linkExplicitlyCausedProcedureToCurrentInjury(facts, sourceDescription) 
   if (!anchors.length && !singleSourceEvent) return;
   const anchorEventIds = new Set(anchors.map(fact => fact.eventId).filter(eventId => eventId && !/^U\d+$/u.test(eventId)));
   if (anchorEventIds.size > 1) return;
-  const currentFacts = facts.filter(fact => positive(fact) && fact.field !== 'prior_injury'
-    && !hasRetrospectiveClinicalEvidence(fact.evidence) && !explicitlyUnlinkedChestInjury(fact));
+  // An explicit causal caveat is about the event under assessment too, even
+  // though it is not an affirmative injury finding.
+  const currentFacts = facts.filter(fact => (positive(fact)
+    || fact.source === 'description' && fact.certainty === 'unknown' && /^SE\d+-\d+$/u.test(fact.parserId || ''))
+    && fact.field !== 'prior_injury' && !hasRetrospectiveClinicalEvidence(fact.evidence) && !explicitlyUnlinkedChestInjury(fact));
   const currentEventIds = new Set(currentFacts.map(fact => fact.eventId)
     .filter(eventId => eventId && !/^U\d+$/u.test(eventId)));
   if (currentEventIds.size > 1) return;
@@ -4946,27 +5200,30 @@ function normalizeSkinSurfaceAreaFacts(inputText) {
     const segments = sentence[0].split(/[，,；;]|或者|或/u).map(value => value.trim()).filter(Boolean);
     for (const [segmentIndex, clause] of segments.entries()) {
       const measurements = [...clause.matchAll(new RegExp(`${amount}\\s*(?:cm\\s*2|平方厘米)`, 'giu'))];
-      const matches = descriptors.filter(item => item.pattern.test(clause));
-      if (measurements.length !== 1 || matches.length !== 1 || !/(?:面积|累计|总面积)/u.test(clause)
+      // Use the preceding clause only when the measurement clause has no descriptor.
+      const context = [segments[segmentIndex - 1], clause].filter(Boolean).join('，');
+      const currentMatches = descriptors.filter(item => item.pattern.test(clause));
+      const matches = currentMatches.length ? currentMatches : descriptors.filter(item => item.pattern.test(context));
+      if (measurements.length !== 1 || matches.length !== 1
         || excludedContext.test(clause)
         || new RegExp(`(?:${amount})\\s*(?:-|–|—|至|到)\\s*$`, 'u')
           .test(clause.slice(0, measurements[0].index))) continue;
       const descriptor = matches[0];
-      if (descriptor.field === 'skin_defect_area_cm2' && !/(?:皮肤(?:组织)?|头皮)缺损/u.test(clause)) continue;
+      if (descriptor.field === 'skin_defect_area_cm2' && !/(?:皮肤(?:组织)?|头皮)缺损/u.test(context)) continue;
       // An organ contusion (lung, brain, liver, ...) is not a skin-surface area.
-      if (descriptor.field === 'skin_contusion_area_cm2' && internalOrgan.test(clause) && !skinCue.test(clause)) continue;
+      if (descriptor.field === 'skin_contusion_area_cm2' && internalOrgan.test(context) && !skinCue.test(context)) continue;
       const measurement = measurements[0];
       const isBelowThreshold = descriptor.field.startsWith('skin_')
         && belowThreshold.test(clause.slice(0, measurement.index));
       const value = /^\d/u.test(measurement[1]) ? Number(measurement[1]) : parseNumber(measurement[1]);
       if (!Number.isFinite(value) || value < 0) continue;
       const parserIndex = sentence.index + segmentIndex;
-      const excerpt = clause.slice(-MAX_FACT_EVIDENCE_CHARS);
+      const excerpt = context.slice(-MAX_FACT_EVIDENCE_CHARS);
       facts.push({ id: `SKINAREA${parserIndex}`, field: descriptor.field, value,
         certainty: isBelowThreshold ? 'excluded' : certaintyFor(clause, 0, clause.length),
         source_type: 'user_text', source_excerpt: excerpt });
       if (descriptor.field === 'skin_abrasion_area_cm2'
-        && /(?:头皮|头顶部|额顶部|颞顶部|颞枕部|顶枕部|枕顶部|枕部)/u.test(clause)) {
+        && /(?:头皮|头顶部|额顶部|颞顶部|颞枕部|顶枕部|枕顶部|枕部)/u.test(context)) {
         facts.push({ id: `SCALPABRASION${parserIndex}`, field: 'scalp_abrasion_area_cm2', value,
           certainty: isBelowThreshold ? 'excluded' : certaintyFor(clause, 0, clause.length),
           source_type: 'user_text', source_excerpt: excerpt });
@@ -5169,6 +5426,12 @@ function normalizeExtractedFacts(value, { description = '', recognizedText = '' 
       ...normalizeGenericNegativeFractureFacts(sourceText),
       ...normalizeReportedSkullFractureDiagnosisFacts(sourceText),
       ...normalizeVertebralFractureDiagnosisFacts(sourceText),
+      ...normalizeLongBoneMultiSiteFractureFacts(sourceText),
+      ...normalizeBilateralNasalFractureFacts(sourceText),
+      ...normalizeFacialScarFacts(sourceText),
+      ...normalizeNasalComminutedFractureFacts(sourceText),
+      ...normalizeProstheticReplacementFacts(sourceText),
+      ...normalizeTympanicPerforationFacts(sourceText),
       ...normalizeNasalSeptumCombinationFacts(sourceText),
       ...normalizeNasalFrontalProcessCombinationFacts(sourceText),
       ...normalizeBodySurfaceContusionFacts(sourceText),
@@ -5179,14 +5442,17 @@ function normalizeExtractedFacts(value, { description = '', recognizedText = '' 
       ...normalizeOrganHematomaDiameterFacts(sourceText),
       ...normalizeCheekPenetratingWoundFacts(sourceText),
       ...normalizeBrainCompressionEvidenceFacts(sourceText),
+      ...normalizeTraumaticSubduralEffusionFacts(sourceText),
       ...normalizeCardiacRuptureFacts(sourceText), ...normalizeClinicalFindingFacts(sourceText),
       ...(source === 'description' ? normalizeMinorClinicalFindingFacts(minorDescriptionFindings) : []),
+      ...(source === 'description' ? normalizeScalpWoundFacts(sourceText) : []),
       ...normalizeSkinScratchClinicalFacts(sourceText),
       ...normalizeGcsScoreFacts(sourceText),
       ...normalizeLungLacerationFacts(sourceText), ...normalizeBowelBladderIncontinenceFacts(sourceText),
       ...normalizeCraniotomyProcedureFacts(sourceText),
       ...normalizeGastrointestinalNonFullThicknessRuptureFacts(sourceText),
       ...normalizeGastrointestinalFullThicknessRuptureFacts(sourceText),
+      ...normalizeDigestiveOperationFacts(sourceText),
       ...normalizeOpenSkullDuralRuptureFacts(sourceText),
       ...normalizeNeckAsphyxiaFacts(sourceText), ...missingMuscleStrengthFacts,
       ...(source === 'description' ? normalizeImplantedProsthesisDamageFacts(sourceText) : []),
@@ -5356,6 +5622,10 @@ function normalizeExtractedFacts(value, { description = '', recognizedText = '' 
     // These checks are populated from original text by the server, not proposed values.
     if (isScopedEvidenceField(field)) continue;
     let value = stableJson(sourceFact.value);
+    if (!scalpLabelHasQuotedSite(value, fullEvidence)) {
+      invalidEvidence = true;
+      continue;
+    }
     let treatmentEvidenceReanchored = false;
     if (field === 'treatment' && typeof value === 'string'
       && !normalizeInput(fullEvidence).includes(normalizeInput(value))) {
@@ -5898,8 +6168,10 @@ function normalizeExtractedFacts(value, { description = '', recognizedText = '' 
         // Do not reintroduce a rejected surface finding through the generic
         // fallback just because its clipped words appear somewhere in the text.
         const minorClaim = rawFact.source === 'description' && minorClinicalFindingClaim(rawFact.value);
+        // The fallback must not undo source checks on the anatomical site.
         if (!isScopedEvidenceField(canonicalField(rawFact.field)) && typeof rawFact.value === 'string'
           && rawFact.value.trim() && facts.length < MAX_NORMALIZED_FACTS && !negated
+          && scalpLabelHasQuotedSite(rawFact.value, evidence)
           && (!minorClaim || minorClinicalClaimHasOriginalSupport(minorClaim, minorDescriptionFindings, evidence, sourceText))) {
           const fact = { id: `F${facts.length + 1}`, field: 'clinical_finding', value: rawFact.value,
             certainty: rawFact.certainty, source: rawFact.source, evidence: rawFact.evidence, verification: 'quoted',

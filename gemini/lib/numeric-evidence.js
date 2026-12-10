@@ -10,9 +10,20 @@ const reliableCertainties = new Set(['reported', 'observed', 'derived']);
 // least two placeholder members; a single "第7、某人骨骨折" cannot establish
 // two ribs on its own.
 const deidentifiedRibList = /第\s*[0-9零〇一二两三四五六七八九十百]+\s*(?<rest>(?:[、,，]\s*(?:(?:第\s*)?[0-9零〇一二两三四五六七八九十百]+|(?:某人|某某))\s*)+)(?:(?:骨\s*)?(?:前肋|后肋|腋肋|肋骨|肋)|骨)\s*(?:新鲜|陈旧)?\s*骨折(?<extra>(?:[、,，]\s*(?:某人|某某)\s*(?:(?:骨|前肋|后肋|腋肋|肋骨|肋)\s*)?(?:新鲜|陈旧)?\s*骨折)*)/u;
+const twoSidedDeidentifiedRibList = /第\s*[0-9零〇一二两三四五六七八九十百]+\s*(?<rest1>(?:[、,，]\s*(?:(?:第\s*)?[0-9零〇一二两三四五六七八九十百]+|(?:某人|某某))\s*)+)(?:肋|骨)\s*[及和与]\s*(?:(?:左侧|右侧|左|右)\s*)?第\s*[0-9零〇一二两三四五六七八九十百]+\s*(?<rest2>(?:[、,，]\s*(?:(?:第\s*)?[0-9零〇一二两三四五六七八九十百]+|(?:某人|某某))\s*)+)\s*(?:骨)?\s*(?:新鲜|陈旧)?\s*骨折/u;
 
 function deidentifiedRibListProfile(evidence) {
-  const match = deidentifiedRibList.exec(normalize(String(evidence || '')));
+  const normalized = normalize(String(evidence || ''));
+  const two = twoSidedDeidentifiedRibList.exec(normalized);
+  if (two?.groups) {
+    const rest1 = two.groups.rest1 || '';
+    const rest2 = two.groups.rest2 || '';
+    return {
+      positions: 2 + (rest1.match(/[、,，]/gu) || []).length + (rest2.match(/[、,，]/gu) || []).length,
+      placeholders: (rest1.match(/(?:某人|某某)/gu) || []).length + (rest2.match(/(?:某人|某某)/gu) || []).length,
+    };
+  }
+  const match = deidentifiedRibList.exec(normalized);
   if (!match?.groups) return null;
   const rest = match.groups.rest || '';
   const extra = match.groups.extra || '';
@@ -249,6 +260,9 @@ export function quotedPredicateEvidenceValue(predicate, fact, facts = []) {
     && fact.source === 'description' && fact.verification === 'quoted'
     && Array.isArray(fact.derivedFrom) && fact.derivedFrom.length > 0) {
     const parents = fact.derivedFrom.map(id => facts.find(candidate => candidate.id === id));
+    // A single-event record may have no event id at all; a deterministic count
+    // is still usable when neither the count nor any parent carries one.
+    const eventless = !fact.eventId && parents.length > 0 && parents.every(parent => parent && !parent.eventId);
     const ribNumberParents = parents.filter(parent => parent?.field === 'fractured_rib_numbers'
       && parent.source === 'description' && parent.verification === 'quoted'
       && ['reported', 'observed', 'derived'].includes(parent.certainty)
@@ -279,7 +293,7 @@ export function quotedPredicateEvidenceValue(predicate, fact, facts = []) {
     const deidentifiedListValue = deidentifiedCountParents.length
       ? Math.max(...deidentifiedCountParents.map(parent => parent.value))
       : new Set(deidentifiedNumberParents.flatMap(parent => parent.value)).size;
-    const deidentifiedListSupported = Boolean(fact.eventId) && deidentifiedParentCount === parents.length
+    const deidentifiedListSupported = (fact.eventId || eventless) && deidentifiedParentCount === parents.length
       && deidentifiedListValue > 0 && fact.value === deidentifiedListValue;
     const distinctRibNumbers = new Set(ribNumberParents.flatMap(parent => parent.value));
     const countsBySide = new Map();
@@ -294,7 +308,7 @@ export function quotedPredicateEvidenceValue(predicate, fact, facts = []) {
       unspecifiedRootCount);
     const lowerBound = Math.max(distinctRibNumbers.size, rootCountLowerBound);
     const upperBound = Math.max(distinctRibNumbers.size * 2, rootCountLowerBound);
-    if (fact.eventId && ribNumberParents.length + rootCountParents.length === parents.length
+    if ((fact.eventId || eventless) && ribNumberParents.length + rootCountParents.length === parents.length
       && lowerBound > 0 && fact.value >= lowerBound && fact.value <= upperBound) return fact.value;
     if (deidentifiedListSupported) return fact.value;
     return null;
